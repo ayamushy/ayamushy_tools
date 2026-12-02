@@ -166,6 +166,19 @@ function migrate(s) {
   // held only in JS drifts from the control the moment you change it and come back.
   if (![0, 10, 20, 50].includes(s.pageSize)) s.pageSize = 10;
   s.cubeSale = !!s.cubeSale;   // 25% off the cube itself, when a sale is running
+  // Cube calculator tab. Its own item, level and lines -- a sandbox, not a gear slot --
+  // so it is repaired field by field rather than trusted.
+  const blank3 = () => [['Zero', 0], ['Zero', 0], ['Zero', 0]];
+  const cc = s.cubeCalc = Object.assign({ item: 'gloves', level: 250, by: 'value',
+    show: 'black', current: blank3(), target: blank3() }, s.cubeCalc || {});
+  if (!CUBE_POOLS[cc.item]) cc.item = 'gloves';
+  if (!LEVELS.includes(Number(cc.level))) cc.level = 250;
+  cc.level = Number(cc.level);
+  for (const k of ['current', 'target']) {
+    if (!Array.isArray(cc[k]) || cc[k].length !== 3) cc[k] = blank3();
+  }
+  if (!['value', 'lines'].includes(cc.by)) cc.by = 'value';
+  if (!CUBE_TYPES.includes(cc.show)) cc.show = 'black';
   // Whether bonus stats can be reset for mesos on your server. Announced in a patch
   // note but not necessarily live, so it defaults OFF: with it off the tool ranks
   // exactly what it ranked before flames had a price, and no flame row can mislead
@@ -177,7 +190,7 @@ function migrate(s) {
   if (!s.compare || typeof s.compare !== 'object') s.compare = {};
   if (![0, 25, 50].includes(s.comparePageSize)) s.comparePageSize = 25;
   // Which tab is showing. Persisted so a reload puts you back where you were.
-  if (!['main', 'compare'].includes(s.tab)) s.tab = 'main';
+  if (!['main', 'compare', 'cube'].includes(s.tab)) s.tab = 'main';
   // Mode policy for 15->16 .. 21->22. Repaired rather than replaced, so a save from
   // before the panel existed lands on all-mode-1 instead of undefined.
   s.sf.modes = Array.from({ length: STAR_ENHANCE_COUNT }, (_, i) => {
@@ -816,7 +829,7 @@ function renderGear() {
     );
 
     if (!meta.cube) {
-      tds.push(dash(), dash(), dash(), dash());   // 3 line pickers + the value cell
+      tds.push(dash(), dash(), dash(), dash(), dash());   // 3 line pickers, %stat, value
       return el('tr', { class: g.on ? null : 'off' }, tds);
     }
 
@@ -849,6 +862,11 @@ function renderGear() {
       tds.push(el('td', {}, sel));
     }
 
+    // WSE pools roll no stat lines at all, so they get a dash, not a 0 that reads
+    // like a bad roll.
+    tds.push(CUBE_POOLS[meta.cube].leg.some(([n]) => n === 'main_stats')
+      ? el('td', { class: 'num', id: 'ps-' + meta.key, text: potStatText(g.lines) })
+      : dash());
     tds.push(el('td', { class: 'num', id: 'pv-' + meta.key,
                         text: stat(cubeCurrentValue(g.lines, weights, g.level)) }));
     return el('tr', { class: g.on ? null : 'off' }, tds);
@@ -861,6 +879,17 @@ function renderPotValue(key) {
   if (!cell) return;
   const g = cur().slots[key];
   cell.textContent = stat(cubeCurrentValue(g.lines, weights, g.level));
+  const ps = document.getElementById('ps-' + key);   // absent on WSE
+  if (ps) ps.textContent = potStatText(g.lines);
+}
+
+/**
+ * Main% + all-stat% across the three lines: 12% LUK + 9% all stat -> "21%". Sub-stat
+ * lines (DEX% on a Xenon) and HP% are left out; this is the figure people quote.
+ */
+function potStatText(lines) {
+  return lines.reduce((t, [n, v]) =>
+    n === 'main_stats' || n === 'all_stats' ? t + Number(v || 0) : t, 0) + '%';
 }
 
 /*
@@ -1395,6 +1424,7 @@ function renderAll() {
   renderChars(); renderScouter(); renderWeights(); renderAmounts();
   renderTabs();
   renderSfSettings(); renderGear(); renderFlameControls(); renderRank();
+  renderCubeCalc();   // cheap: a few thousand combos, and it follows the character's weights
   // Deliberately last, and never with recompute: it runs every selected character from
   // cold, so page load and character switches must not pay for it uninvited.
   renderCompare(false);
@@ -1592,7 +1622,7 @@ function compareMerged(which) {
  * The compare tab is still not computed on open: switching to it is cheap, and the table
  * asks for recalculate. Opening a tab should not freeze the page for seconds.
  */
-const TABS = ['main', 'compare'];
+const TABS = ['main', 'compare', 'cube'];
 
 function renderTabs() {
   const active = TABS.includes(state.tab) ? state.tab : 'main';
@@ -1611,6 +1641,237 @@ function showTab(name) {
   // Rows are only drawn for the visible pane, so the compare tables have to be built when
   // the tab is first shown -- from cache, never recomputing.
   if (state.tab === 'compare') renderCompare(false);
+  if (state.tab === 'cube') renderCubeCalc();
+}
+
+/* ============================================================ cube calculator */
+
+/*
+ * A sandbox for one cube question: pick an item, its current lines and (optionally) a
+ * target, and see the odds for both cubes plus every roll that counts. The ranking only
+ * ever shows the cheapest rungs and one example roll each, which hid what its averages
+ * were made of; this lays them open. The engine is cubeCalc() in cubing.js.
+ */
+const CUBE_CALC_ITEMS = [
+  ['hat', 'Hat'], ['top', 'Top'], ['bottom', 'Bottom'], ['gloves', 'Gloves'],
+  ['shoes', 'Shoes'], ['cape_belt_shoulder', 'Cape / belt / shoulder'],
+  ['acc', 'Accessory'], ['heart', 'Heart'], ['weapon', 'Weapon'],
+  ['secondary', 'Secondary'], ['emblem', 'Emblem'],
+];
+const CUBE_CALC_ROWS = 15;   // rolls listed before "show all"
+
+function renderCubeCalc() {
+  const box = document.getElementById('cubeCalcBox');
+  if (!box) return;
+  const cc = state.cubeCalc;
+  const c = cur();
+  const scored = !!weights && !weights.empty;
+  const subs = scored ? cubeSubStats(weights) : [];
+  const blank3 = () => [['Zero', 0], ['Zero', 0], ['Zero', 0]];
+  const rerender = () => { save(); renderCubeCalc(); };
+  const has = (lines) => lines.some(([n, v]) => n !== 'Zero' && Number(v));
+
+  // ---- inputs
+  const fromGear = el('select', { title: 'copy item type, level and current lines from one of your slots' },
+    [el('option', { value: '', text: 'load from my gear…' }),
+     ...SLOTS.filter(m => m.cube).map(m => el('option', {
+       value: m.key, text: `${m.label} (lv ${c.slots[m.key].level})` }))]);
+  fromGear.addEventListener('change', () => {
+    const m = SLOTS.find(x => x.key === fromGear.value);
+    if (!m) return;
+    const g = c.slots[m.key];
+    cc.item = m.cube; cc.level = g.level;
+    cc.current = g.lines.map(([n, v]) => [n, v]);
+    rerender();
+  });
+
+  const itemSel = el('select', {}, CUBE_CALC_ITEMS.map(([k, label]) =>
+    el('option', { value: k, text: label, selected: k === cc.item })));
+  itemSel.addEventListener('change', () => {
+    cc.item = itemSel.value;
+    // keep whichever lines the new item can roll; blank the rest
+    const ok = new Set(cubeLineOptions(cc.item, cc.level, subs, false).map(([n, v]) => `${n}|${v}`));
+    for (const k of ['current', 'target']) {
+      cc[k] = cc[k].map(([n, v]) => ok.has(`${n}|${v}`) ? [n, v] : ['Zero', 0]);
+    }
+    rerender();
+  });
+
+  const lvSel = el('select', {}, LEVELS.map(l =>
+    el('option', { value: l, text: 'lv ' + l, selected: l === cc.level })));
+  lvSel.addEventListener('change', () => {
+    const from = cc.level;
+    cc.level = +lvSel.value;
+    for (const k of ['current', 'target']) cc[k] = cubeRelevelLines(cc[k], from, cc.level);
+    rerender();
+  });
+
+  const byBtn = (k, label, title) => el('button', {
+    class: cc.by === k ? 'on' : null, text: label, title,
+    disabled: k === 'value' && !scored,
+    onclick: () => { cc.by = k; rerender(); },
+  });
+
+  const sale = el('input', { type: 'checkbox' });
+  sale.checked = !!state.cubeSale;
+  sale.addEventListener('change', () => {
+    // the same switch as the star force settings', so the ranking follows it too
+    state.cubeSale = sale.checked; save(); cubeScanCacheClear();
+    renderSfSettings(); renderRank(); renderCubeCalc();
+  });
+
+  const options = cubeLineOptions(cc.item, cc.level, subs, false)
+    .filter(([n]) => n !== 'Zero').map(([n, v]) => [`${n}|${v}`, `${n} ${v}`]);
+  const known = new Set(options.map(([k]) => k));
+  const pickers = (which) => cc[which].map(([name, value], i) => {
+    const held = `${name}|${value}`;
+    const list = [['Zero|0', '—'], ...options];
+    // a value this item can't roll (left over from an edit) still reads as itself
+    if (name !== 'Zero' && !known.has(held)) list.push([held, `${name} ${value}`]);
+    const sel = el('select', { style: 'width:150px' }, list.map(([v, label]) =>
+      el('option', { value: v, text: label, selected: v === held })));
+    sel.addEventListener('change', () => {
+      const [n, v] = sel.value.split('|');
+      cc[which][i] = [n, +v];
+      rerender();
+    });
+    return sel;
+  });
+  const worth = (lines) => scored && has(lines)
+    ? el('span', { class: 'note', text: `worth ${stat(cubeCurrentValue(lines, weights))}` }) : null;
+
+  const inputs = [
+    el('div', { class: 'bar', style: 'margin-bottom:10px' }, [
+      fromGear, itemSel, lvSel,
+      el('span', { class: 'note', text: 'count a roll by' }),
+      byBtn('value', 'value', 'worth at least as much under your MapleScouter weights '
+        + '(what the ranking uses): 3x Crit DMG counts toward 2x Crit DMG + 13% stat'),
+      byBtn('lines', 'lines', 'has at least these lines, type by type, as brendonmay’s '
+        + 'calculator and cubing.py count: 13% stat AND 16% Crit DMG, nothing else'),
+      el('span', { class: 'spacer' }),
+      el('label', { class: 'row note' }, [sale, document.createTextNode('cube sale (25% off)')]),
+    ]),
+    el('div', { class: 'two', style: 'margin-bottom:12px' }, [
+      el('div', { class: 'fld' }, [
+        el('label', { text: 'current lines' }),
+        el('div', { class: 'row', style: 'flex-wrap:wrap' }, [...pickers('current'), worth(cc.current)]),
+      ]),
+      el('div', { class: 'fld' }, [
+        el('label', { text: 'target (optional) — blank asks for anything better than current' }),
+        el('div', { class: 'row', style: 'flex-wrap:wrap' }, [...pickers('target'), worth(cc.target),
+          has(cc.target)
+            ? el('button', { text: 'clear', onclick: () => { cc.target = blank3(); rerender(); } })
+            : null]),
+      ]),
+    ]),
+  ];
+
+  if (!has(cc.current) && !has(cc.target)) {
+    box.replaceChildren(...inputs,
+      el('p', { class: 'empty', text: 'Pick the current lines, a target, or both.' }));
+    return;
+  }
+
+  // ---- results, both cubes
+  const results = CUBE_TYPES.map(ct => cubeCalc(ct, cc.item, cc.level, weights,
+    { current: cc.current, target: cc.target, by: cc.by, sale: !!state.cubeSale }));
+  const by = results[0].by;   // 'value' falls back to 'lines' without a paste
+  const question = has(cc.target)
+    ? (by === 'value' ? 'any roll worth at least as much as the target'
+                      : 'any roll with at least the target’s lines')
+    : (by === 'value' ? 'any roll worth more than the current lines'
+                      : 'any roll with more of the current lines’ types and none less');
+
+  const int = (n) => isFinite(n) ? Math.round(n).toLocaleString() : '—';
+  // pctText floors at "<0.01%", which is every interesting roll here, so the calculator
+  // keeps two significant digits down to 0.0001% and quotes "1 in N" beside it
+  const pct2 = (p) => {
+    const v = p * 100;
+    if (v >= 1) return v.toFixed(1) + '%';
+    return v >= 1e-4 ? String(Number(v.toPrecision(2))) + '%' : '<0.0001%';
+  };
+  const oneIn = (p) => p > 0 ? `1 in ${int(1 / p)}` : '—';
+  const cubesCost = (r, n) => r.prob > 0 ? `${int(n)} cubes · ${meso(n * r.costPerCube)}` : '—';
+  const avgCost = (r) => r.prob > 0 ? r.cubes * r.costPerCube : Infinity;
+  const cheapest = results.reduce((a, b) => avgCost(b) < avgCost(a) ? b : a);
+  const td = (text, cls) => el('td', { class: 'num' + (cls ? ' ' + cls : ''), text });
+  const sumRow = (label, cell, title) => el('tr', {}, [
+    el('td', { class: 'slot-name', text: label, title }),
+    ...results.map(r => cell(r)),
+  ]);
+  const summary = [
+    sumRow('chance per cube', r => td(r.prob > 0
+      ? `${pct2(r.prob)} (${oneIn(r.prob)})` : 'impossible on this item')),
+    sumRow('average', r => td(cubesCost(r, r.cubes), r === cheapest && r.prob > 0 ? 'best' : null),
+      'the mean; the long unlucky tail pulls it above the median'),
+    ...[50, 75, 90].map(q => sumRow(q === 50 ? 'median' : `${q}% of the time`,
+      r => td(r.prob > 0 ? cubesCost(r, geometricPct(r.prob, q)) : '—'),
+      `done within this many cubes ${q}% of the time`)),
+    sumRow('meso per cube', r => td(meso(r.costPerCube)),
+      'the cube (less the sale, if ticked) plus the fee to reveal the potential, '
+      + 'which grows with item level'),
+  ];
+  if (scored) {
+    summary.push(
+      sumRow('average gain', r => td(r.avgGain == null ? '—' : `+${stat(r.avgGain)}`),
+        'averaged over every roll that counts -- the table below shows what goes into it'),
+      sumRow('meso per stat', r => td(r.avgGain > 0 ? meso(avgCost(r) / r.avgGain) : '—')),
+    );
+  }
+
+  // ---- the rolls behind one cube's figure
+  const shown = results.find(r => r.cubeType === cc.show) || results[0];
+  const showAll = !!view.cubeCalcAll;
+  const rows = showAll ? shown.hits : shown.hits.slice(0, CUBE_CALC_ROWS);
+  const share = (x) => (x * 100).toFixed(x < 0.01 ? 2 : 1) + '%';
+  const signed = (x) => Math.abs(x) < 1e-9 ? '0' : (x > 0 ? '+' : '') + stat(x);
+  const hitRows = rows.map(h => el('tr', {}, [
+    el('td', { text: h.text }),
+    td(oneIn(h.prob)),
+    td(share(h.share)),
+    ...(scored ? [td(stat(h.value)), td(signed(h.gain))] : []),
+  ]));
+  if (!shown.hits.length) {
+    hitRows.push(el('tr', {}, el('td', { colspan: 5, class: 'empty',
+      text: `no ${shown.cubeType} cube roll on this item reaches it` })));
+  } else if (scored) {
+    hitRows.push(el('tr', {}, [
+      el('td', { class: 'best', text: 'average of all of them' }),
+      td(oneIn(shown.prob)), td('100%'),
+      td(stat(shown.currentValue + shown.avgGain)), td(signed(shown.avgGain), 'best'),
+    ]));
+  }
+
+  // filter: replaceChildren, unlike el(), renders a null as the text "null"
+  box.replaceChildren(...[...inputs,
+    el('p', { class: 'note', style: 'margin:0 0 6px', text: `Counting ${question}.` }),
+    el('div', { class: 'scroll' }, el('table', { style: 'width:auto; min-width:60%' }, [
+      el('thead', {}, el('tr', {}, [el('th', {}),
+        ...results.map(r => el('th', { class: 'num', text: `${r.cubeType} cube` }))])),
+      el('tbody', {}, summary),
+    ])),
+    el('div', { class: 'bar', style: 'margin:16px 0 8px' }, [
+      el('h2', { style: 'margin:0', text: 'Rolls that count' }),
+      ...results.map(r => el('button', {
+        class: r === shown ? 'on' : null, text: r.cubeType,
+        onclick: () => { cc.show = r.cubeType; rerender(); } })),
+      el('span', { class: 'note', text: `${shown.hits.length} distinct rolls, most likely first` }),
+    ]),
+    el('div', { class: 'scroll' }, el('table', { style: 'width:auto; min-width:60%' }, [
+      el('thead', {}, el('tr', {}, [
+        el('th', { text: 'Roll' }), el('th', { class: 'num', text: 'Chance per cube' }),
+        el('th', { class: 'num', text: 'Share of hits' }),
+        ...(scored ? [el('th', { class: 'num', text: 'Value' }),
+                      el('th', { class: 'num', text: 'Gain' })] : []),
+      ])),
+      el('tbody', {}, hitRows),
+    ])),
+    shown.hits.length > CUBE_CALC_ROWS
+      ? el('button', { style: 'margin-top:8px',
+          text: showAll ? 'show fewer' : `show all ${shown.hits.length}`,
+          onclick: () => { view.cubeCalcAll = !showAll; renderCubeCalc(); } })
+      : null,
+  ].filter(Boolean));
 }
 
 function renderCompare(recompute = false) {

@@ -183,38 +183,23 @@ function cubeExpandPool(entries, subs) {
 }
 
 /*
- * The main/all-stat one-currency collapse exists for one reason: when all-stat is
- * worth MORE per point than main%, scoring the gap lets a roll with fewer total
- * percent outscore one with more (27% all-stat beating 30% main), and fills the
- * ladder with lateral 30%->30% rerolls. Collapsing both to the main% weight kills
- * that inversion.
+ * All-stat% is scored at its own weight from the paste, which carries what it adds to
+ * the secondary stat(s) as well as the main stat: 12.69 per point against DEX%'s 11.09
+ * on a real DEX paste, 3x a single stat% for a Xenon, and below main% for a Demon
+ * Avenger (all-stat buys a DA nothing past STR).
  *
- * So it applies exactly where the inversion is possible, and is bounded on both
- * sides:
- *   all-stat BELOW main%  -- no inversion possible, the natural ordering is
- *                            already right. Keep the true, lower weight; a Demon
- *                            Avenger sits here (0.561 vs 0.748) and collapsing
- *                            would overvalue its all-stat lines by a third.
- *   within 1.6x above     -- collapse. Every single-stat class (mage 13.84 vs
- *                            12.21, Shadower 13.5 vs 11.9).
- *   beyond 1.6x above     -- do not collapse. Xenon runs on three stats so values
- *                            All Stat% at roughly triple a single stat%, and
- *                            collapsing would price its best line at a third.
- *
- * Every comparison here is a ratio, so this holds for either MapleScouter format.
+ * From Sep to Dec 2026 a single-stat class had all-stat collapsed onto the main-stat%
+ * weight ("30% is 30%"), because scoring the gap offered lateral rerolls captioned
+ * "stat 30" -> "stat 30". Those rolls now read "main 20, all 10", so the difference is
+ * visible, and it is a real one: the secondary stat does add damage.
  */
-const CUBE_ALLSTAT_COLLAPSE_MAX = 1.6;
-
 function cubeAllStatWeight(w) {
-  const main = w.mainPct || 0, all = w.allStatPct || 0;
-  if (!main) return all;
-  const collapse = all >= main && all <= CUBE_ALLSTAT_COLLAPSE_MAX * main;
-  return collapse ? main : all;
+  return w.allStatPct || 0;
 }
 
-/** True when main% and all-stat% are being treated as one currency. */
+/** True when main% and all-stat% are shown as one "stat" figure -- only without weights. */
 function cubeStatCollapsed(w) {
-  return !w || cubeAllStatWeight(w) === (w.mainPct || 0);
+  return !w;
 }
 
 /**
@@ -345,23 +330,8 @@ function cubeProb(cubeType, category, desired, itemLevel = 0) {
  * IED, which is exactly right for one added line and optimistic for two.
  */
 /*
- * Main-stat% and all-stat% are scored as the same currency.
- *
- * All-stat also lifts the secondary stat, so strictly it is worth a bit more per
- * point -- 13.84 against 12.21 on the sample weights. But scoring that gap makes
- * the target scan treat 13+10+7 and 10+10+10 as *different* goals even though both
- * are plainly "30% stat", so the ladder fills with lateral rerolls: three separate
- * rows at 383, 394 and 399 all captioned "stat 30", offering to spend 8-12b
- * turning 30% into a differently-composed 30%.
- *
- * Per the user the secondary-stat contribution is not significant enough to be
- * worth that noise, so any composition summing to the same percentage now scores
- * identically. The practical effect is that the value lattice becomes multiples of
- * the main-stat weight, "30% is 30%", and an item already at 30% correctly sees no
- * 30% target offered.
- *
- * Flames are untouched and keep the distinct all-stat weight -- there is no
- * main-stat% flame line, so nothing is being conflated there.
+ * Main-stat% and all-stat% are separate currencies: see cubeAllStatWeight. Flames have
+ * always kept the distinct all-stat weight -- there is no main-stat% flame line.
  */
 function cubeValue(sums, w) {
   let total = 0;
@@ -537,17 +507,18 @@ function cubeTargetScanAll(category, w, currentValue, limit = 5,
 }
 
 /**
- * Readable summary of a rolled line set: "stat 30, IED 30" rather than
- * "all_stats 10, main_stats 20, IED 30".
+ * Readable summary of a rolled line set: "main 20, all 10, IED 30" rather than
+ * "main_stats 20, all_stats 10, IED 30".
  *
- * main_stats and all_stats both raise main stat, so their percentages are added --
- * consistent with cubeValue(), which scores them at the same weight. Non-stat lines
- * keep the dropdown's grouping order.
+ * With weights, main and all stat stay apart because they score differently. Without
+ * (the calculator counting by lines), they add up to one "stat" figure, the way
+ * brendonmay's calculator and cubing.py count them. Non-stat lines keep the dropdown's
+ * grouping order.
  */
 function cubeExampleText(sums, w = null) {
   if (!sums) return '';
-  // merge main+all into one 'stat' figure only while they are one currency;
-  // for a Xenon they are not, and folding them would hide the distinction
+  // merge main+all into one 'stat' figure only when there are no weights to tell
+  // them apart (counting by lines); with weights they score differently
   const collapsed = cubeStatCollapsed(w);
   let statTotal = 0;
   const rest = [];
@@ -564,7 +535,7 @@ function cubeExampleText(sums, w = null) {
   rest.sort((a, b) => rank(a[0]) - rank(b[0]));
 
   const parts = rest.map(([n, v]) => `${n === 'all_stats' ? 'all' : n} ${v}`);
-  if (statTotal) parts.unshift(`stat ${statTotal}`);
+  if (statTotal) parts.unshift(`${collapsed ? 'stat' : 'main'} ${statTotal}`);
   return parts.join(', ');
 }
 
@@ -607,6 +578,129 @@ function cubeRelevelLines(lines, fromLevel, toLevel) {
     const d = cubeLineValue(name, 0, toLevel) - cubeLineValue(name, 0, fromLevel);
     return [name, Number(value) + d];
   });
+}
+
+/* ===========================================================================
+ * Cube calculator: the odds behind one target, with every roll that counts laid out.
+ *
+ * Two ways for a roll to count, because the two tools people compare against differ:
+ *   'value'  worth at least as much as the reference under the paste's weights -- the
+ *            ranking's test, so 3x Crit DMG beats 2x Crit DMG + 13% stat.
+ *   'lines'  has at least the reference's lines, type by type -- brendonmay's
+ *            calculator and cubing.py: stat >= 13 AND Crit DMG >= 16, nothing else.
+ * With a target the reference is the target and the bar is "at least"; without one it
+ * is the current lines and the bar is "strictly better".
+ * ======================================================================== */
+
+// Lines with no combat value. The value test can't score them, so whatever the
+// reference has of them is required as-is: re-rolling a -4s hat for stat means
+// keeping the -4s.
+const CUBE_UNSCORED = ['CD', 'Drop', 'Meso'];
+
+/** Lines summed by name, Zero dropped: two 8% Crit DMG lines -> { 'Crit DMG': 16 }. */
+function cubeLineSums(lines) {
+  const sums = {};
+  for (const [name, value] of lines || []) {
+    if (!name || name === 'Zero' || !Number(value)) continue;
+    sums[name] = (sums[name] || 0) + Number(value);
+  }
+  return sums;
+}
+
+/*
+ * Line types as the by-lines test sees them. Main and all stat pool into one "stat",
+ * which is how brendonmay ("% stat including % allstat lines") and cubing.py ("stats")
+ * both count; a Xenon's sub-stat lines stay separate.
+ */
+function cubeLineGroups(sums) {
+  const g = {};
+  for (const n in sums) {
+    const k = (n === 'main_stats' || n === 'all_stats') ? 'stat' : n;
+    g[k] = (g[k] || 0) + sums[n];
+  }
+  return g;
+}
+
+/** At least `ref` of every line type it has; cooldown is negative, so "at least" is <=. */
+function cubeMeetsLines(have, ref) {
+  for (const k in ref) {
+    const want = ref[k], got = have[k] || 0;
+    if (want < 0 ? got > want : got < want) return false;
+  }
+  return true;
+}
+
+function cubeSameLines(a, b) {
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if ((a[k] || 0) !== (b[k] || 0)) return false;
+  }
+  return true;
+}
+
+/**
+ * Chance one cube of `cubeType` lands a roll that counts, and every such roll grouped
+ * the way it reads ("stat 13, Crit DMG 16"), most likely first.
+ *
+ * Gains are against `current` and only exist when there are weights to measure with.
+ * Without weights the value test has nothing to score, so it falls back to lines.
+ */
+function cubeCalc(cubeType, category, itemLevel, w,
+                  { current = [], target = [], by = 'value', sale = false } = {}) {
+  const scored = !!w && !w.empty;
+  if (!scored) by = 'lines';
+  const subs = scored ? cubeSubStats(w) : [];
+  const curSums = cubeLineSums(current);
+  const tgtSums = cubeLineSums(target);
+  const hasTarget = Object.keys(tgtSums).length > 0;
+  const ref = hasTarget ? tgtSums : curSums;
+  // the same 4-decimal rounding the ranking's scan uses, for the same reason: an
+  // unrounded reference sits a hair under its own rounded re-roll
+  const round4 = (x) => Math.round(x * 1e4) / 1e4;
+  const curValue = scored ? cubeValue(curSums, w) : null;
+
+  let counts;
+  if (by === 'value') {
+    const bar = round4(cubeValue(ref, w));
+    const must = {};
+    for (const n of CUBE_UNSCORED) if (ref[n]) must[n] = ref[n];
+    counts = (s) => {
+      const v = round4(cubeValue(s, w));
+      return (hasTarget ? v >= bar : v > bar) && cubeMeetsLines(s, must);
+    };
+  } else {
+    const refG = cubeLineGroups(ref);
+    counts = (s) => {
+      const g = cubeLineGroups(s);
+      return cubeMeetsLines(g, refG) && (hasTarget || !cubeSameLines(g, refG));
+    };
+  }
+
+  const groups = new Map();
+  let prob = 0;
+  for (const c of cubeCombos(cubeType, category, itemLevel, subs)) {
+    if (!counts(c.sums)) continue;
+    prob += c.prob;
+    const text = cubeExampleText(c.sums, scored ? w : null) || 'nothing useful';
+    const e = groups.get(text) || { text, prob: 0, weighted: 0 };
+    e.prob += c.prob;
+    if (scored) e.weighted += c.prob * cubeValue(c.sums, w);
+    groups.set(text, e);
+  }
+
+  const hits = [...groups.values()].map(e => {
+    const value = scored ? e.weighted / e.prob : null;
+    return { text: e.text, prob: e.prob, share: prob > 0 ? e.prob / prob : 0,
+             value, gain: scored ? value - curValue : null };
+  }).sort((a, b) => b.prob - a.prob || (b.value || 0) - (a.value || 0));
+
+  const avgValue = scored && prob > 0 ? hits.reduce((a, h) => a + h.share * h.value, 0) : null;
+  return {
+    cubeType, by, hasTarget, prob, hits,
+    cubes: prob > 0 ? 1 / prob : Infinity,
+    costPerCube: cubeCostPerUse(cubeType, itemLevel, sale),
+    currentValue: curValue,
+    avgGain: avgValue == null ? null : avgValue - curValue,
+  };
 }
 
 // Display order for the line dropdowns: offensive lines first, then the

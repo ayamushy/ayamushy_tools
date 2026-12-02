@@ -334,9 +334,9 @@ function weightsProfileText(w) {
   } else {
     bits.push(`${w.mainStat} main` + (secondaries.length ? `, ${secondaries.join('/')} secondary` : ''));
   }
-  bits.push(cubeStatCollapsed(w)
-    ? 'main% and all-stat% priced as one currency'
-    : 'all-stat% kept at its own, higher weight');
+  if (w.mainPct > 0 && w.allStatPct > 0) {
+    bits.push(`all-stat% at its own weight (${(w.allStatPct / w.mainPct).toFixed(2)}× main%)`);
+  }
   const subs = cubeSubStats(w);
   if (subs.length) bits.push('counting ' + subs.map(s => s + '%').join(' and ') + ' potential lines');
   if ((w.hpStat || 0) > 0) bits.push('flat-HP flame lines valued');
